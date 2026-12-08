@@ -1,0 +1,23 @@
+name: Unpack MVP
+on:
+  push:
+    paths: ['Eat1st-mvp.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          unzip -q Eat1st-mvp.zip -d /tmp/x
+          rm -f firebase.js
+          cp -a /tmp/x/eat1st/. .
+          touch .nojekyll
+          rm Eat1st-mvp.zip
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add -A
+          git commit -m "Unpack Eat1st MVP"
+          git push
