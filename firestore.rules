@@ -1,0 +1,398 @@
+rules_version = '2';
+// Eat1st — Firestore Security Rules.
+// Бэкенд-логики (Cloud Functions) на тарифе Spark нет, поэтому ВСЕ инварианты (цена, остаток, статусы,
+// сроки, роли) проверяются здесь: клиент присылает транзакцию, сервер Firestore сверяет её с правилами.
+// ВНИМАНИЕ: правила не проверены на эмуляторе в среде разработки. Перед публикацией запустите tests/rules.test.js.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- общие функции ----------
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function isAdmin() {
+      return signedIn() && (request.auth.token.get('admin', false) == true
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function hasProfile() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function isActive() { return hasProfile() && me().status == 'active'; }
+    function emailOk() { return request.auth.token.get('email_verified', false) == true; }
+    function isStr(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+    function isInt(v, min, max) { return v is int && v >= min && v <= max; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function businessVerified(b) {
+      return get(/databases/$(database)/documents/businesses/$(b)).data.verificationStatus == 'verified';
+    }
+
+    // ---------- администраторы (создаются ТОЛЬКО вручную в консоли Firebase) ----------
+    match /admins/{adminId} {
+      allow get: if signedIn() && adminId == uid();
+      allow list, write: if false;
+    }
+
+    // ---------- пользователи ----------
+    match /users/{userId} {
+      allow get: if signedIn() && (userId == uid() || isAdmin());
+      allow list: if isAdmin();
+      // Роль можно выбрать только donor/receiver. Admin через регистрацию получить нельзя.
+      allow create: if signedIn() && userId == uid()
+        && request.resource.data.keys().hasOnly(['uid','role','name','email','phone','district','lang','status','createdAt','updatedAt'])
+        && request.resource.data.keys().hasAll(['uid','role','name','email','status','createdAt'])
+        && request.resource.data.uid == uid()
+        && request.resource.data.role in ['donor', 'receiver']
+        && request.resource.data.status == 'active'
+        && isStr(request.resource.data.name, 2, 80)
+        && isStr(request.resource.data.email, 3, 120)
+        && request.resource.data.createdAt == request.time;
+      allow update: if signedIn() && (
+        (userId == uid() && resource.data.status == 'active'
+          && changed().hasOnly(['name','phone','district','lang','updatedAt'])
+          && isStr(request.resource.data.name, 2, 80))
+        || (isAdmin() && changed().hasOnly(['status','updatedAt'])
+          && request.resource.data.status in ['active', 'blocked']));
+      allow delete: if false;
+
+      match /favorites/{listingId} {
+        allow read, create, delete: if signedIn() && userId == uid() && (request.method == 'delete' || isActive());
+        allow update: if false;
+      }
+    }
+
+    // ---------- индекс БИН: один БИН = один бизнес-профиль ----------
+    match /binIndex/{bin} {
+      allow get: if signedIn() && (isAdmin() || resource.data.ownerId == uid());
+      allow create: if signedIn() && bin.matches('^[0-9]{12}$')
+        && request.resource.data.keys().hasOnly(['ownerId','createdAt'])
+        && request.resource.data.ownerId == uid()
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+      allow list: if false;
+    }
+
+    // ---------- бизнесы ----------
+    match /businesses/{bizId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn() && bizId == uid()
+        && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'donor'
+        && existsAfter(/databases/$(database)/documents/businesses/$(bizId)/private/profile)
+        && getAfter(/databases/$(database)/documents/binIndex/$(getAfter(/databases/$(database)/documents/businesses/$(bizId)/private/profile).data.bin)).data.ownerId == uid()
+        && request.resource.data.keys().hasOnly(['ownerId','name','type','address','lat','lng','district','openFrom','openTo','instagram','verificationStatus','verificationNote','ratingSum','ratingCount','lastReviewId','createdAt','updatedAt'])
+        && request.resource.data.ownerId == uid()
+        && isStr(request.resource.data.name, 2, 60)
+        && request.resource.data.type in ['bakery','cafe','confect','shop']
+        && isStr(request.resource.data.address, 8, 120)
+        && request.resource.data.lat is number && request.resource.data.lat >= 49.0 && request.resource.data.lat <= 51.0
+        && request.resource.data.lng is number && request.resource.data.lng >= 72.0 && request.resource.data.lng <= 74.5
+        && request.resource.data.verificationStatus == 'pending'
+        && request.resource.data.ratingSum == 0 && request.resource.data.ratingCount == 0
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if signedIn() && (
+        // владелец: после проверки название и адрес менять нельзя (только админ через повторную проверку)
+        (bizId == uid() && isActive() && resource.data.verificationStatus != 'verified'
+          && changed().hasOnly(['name','type','address','lat','lng','district','openFrom','openTo','instagram','updatedAt']))
+        || (bizId == uid() && isActive() && resource.data.verificationStatus == 'verified'
+          && changed().hasOnly(['type','lat','lng','district','openFrom','openTo','instagram','updatedAt']))
+        // администратор: проверка бизнеса
+        || (isAdmin() && changed().hasOnly(['verificationStatus','verificationNote','updatedAt'])
+          && request.resource.data.verificationStatus in ['pending','verified','rejected','suspended'])
+        // получатель: пересчёт рейтинга строго вместе с созданием отзыва
+        || ratingUpdateOk(bizId));
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow read: if signedIn() && (bizId == uid() || isAdmin());
+        allow create: if signedIn() && bizId == uid() && docId == 'profile'
+          && request.resource.data.keys().hasOnly(['bin','contactName','contactPosition','phone','email','venuePhoto','updatedAt'])
+          && request.resource.data.keys().hasAll(['bin','contactName','phone','email'])
+          && request.resource.data.bin.matches('^[0-9]{12}$')
+          && isStr(request.resource.data.contactName, 2, 80)
+          && isStr(request.resource.data.phone, 10, 20)
+          && isStr(request.resource.data.email, 3, 120)
+          && (!('venuePhoto' in request.resource.data) || (request.resource.data.venuePhoto is string && request.resource.data.venuePhoto.size() < 200000));
+        // БИН неизменяем владельцем: смена только через поддержку/админа
+        allow update: if signedIn() && bizId == uid() && isActive()
+          && request.resource.data.bin == resource.data.bin
+          && request.resource.data.keys().hasOnly(['bin','contactName','contactPosition','phone','email','venuePhoto','updatedAt']);
+        allow delete: if false;
+      }
+    }
+
+    function ratingUpdateOk(bizId) {
+      return isActive() && me().role == 'receiver'
+        && changed().hasOnly(['ratingSum','ratingCount','lastReviewId','updatedAt'])
+        && !exists(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId))
+        && existsAfter(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId))
+        && getAfter(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId)).data.businessId == bizId
+        && getAfter(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId)).data.receiverId == uid()
+        && request.resource.data.ratingCount == resource.data.ratingCount + 1
+        && request.resource.data.ratingSum == resource.data.ratingSum
+             + getAfter(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId)).data.rating;
+    }
+
+    // ---------- объявления ----------
+    function maxHours(cat) { return {'bread': 24, 'pastries': 18, 'cakes': 12, 'desserts': 12, 'other': 12}[cat]; }
+
+    function validNewListing() {
+      let d = request.resource.data;
+      let b = get(/databases/$(database)/documents/businesses/$(uid())).data;
+      return d.keys().hasOnly(['donorId','businessId','businessName','businessAddress','lat','lng','title','description','category','thumb','imageCount','price','totalQuantity','availableQuantity','reservedQuantity','soldQuantity','producedAt','availableUntil','holdMinutes','expirationInfo','ingredients','allergens','status','priorityUid','priorityUntil','lastResId','createdAt','updatedAt'])
+        && d.keys().hasAll(['donorId','businessId','title','category','thumb','imageCount','price','totalQuantity','availableQuantity','reservedQuantity','soldQuantity','producedAt','availableUntil','holdMinutes','expirationInfo','status','createdAt'])
+        && d.donorId == uid() && d.businessId == uid()
+        && b.verificationStatus == 'verified'
+        && d.businessName == b.name && d.businessAddress == b.address && d.lat == b.lat && d.lng == b.lng
+        && isStr(d.title, 3, 60)
+        && (!('description' in d) || isStr(d.description, 0, 500))
+        && d.category in ['bread','pastries','cakes','desserts','other']
+        && isStr(d.thumb, 100, 60000)
+        && isInt(d.imageCount, 1, 3)
+        && isInt(d.price, 0, 100000)
+        && isInt(d.totalQuantity, 1, 500)
+        && d.availableQuantity == d.totalQuantity && d.reservedQuantity == 0 && d.soldQuantity == 0
+        && d.holdMinutes in [30, 60, 120]
+        && isStr(d.expirationInfo, 3, 300)
+        && (!('ingredients' in d) || isStr(d.ingredients, 0, 500))
+        && (!('allergens' in d) || isStr(d.allergens, 0, 300))
+        && d.status == 'active'
+        && d.priorityUid == null && d.priorityUntil == null && d.lastResId == null
+        && d.producedAt is timestamp && d.producedAt <= request.time + duration.value(5, 'm')
+        && d.producedAt >= request.time - duration.value(24, 'h')
+        && d.availableUntil is timestamp
+        && d.availableUntil > request.time + duration.value(10, 'm')
+        && d.availableUntil <= request.time + duration.value(24, 'h')
+        // безопасный срок реализации зависит от категории (платформенное ограничение, не медицинская норма)
+        && d.availableUntil <= d.producedAt + duration.value(maxHours(d.category), 'h')
+        && d.createdAt == request.time;
+    }
+
+    function ownerListingUpdate() {
+      let d = request.resource.data;
+      return resource.data.donorId == uid()
+        && changed().hasOnly(['title','description','price','totalQuantity','availableQuantity','reservedQuantity','soldQuantity','status','thumb','imageCount','expirationInfo','ingredients','allergens','availableUntil','holdMinutes','priorityUid','priorityUntil','lastResId','updatedAt'])
+        && d.status in ['active', 'hidden']
+        && isStr(d.title, 3, 60)
+        && (!('description' in d) || isStr(d.description, 0, 500))
+        && isInt(d.price, 0, 100000)
+        // цену можно менять только пока нет активных броней
+        && (d.price == resource.data.price || resource.data.reservedQuantity == 0)
+        && d.availableQuantity >= 0 && d.reservedQuantity >= 0 && d.soldQuantity >= 0
+        && d.availableQuantity + d.reservedQuantity + d.soldQuantity == d.totalQuantity
+        && isInt(d.totalQuantity, 1, 500)
+        && d.holdMinutes in [30, 60, 120]
+        && d.availableUntil <= resource.data.producedAt + duration.value(maxHours(resource.data.category), 'h')
+        && d.availableUntil <= resource.data.createdAt + duration.value(24, 'h');
+    }
+
+    // получатель бронирует: остаток и цена проверяются по самой брони, созданной в той же транзакции
+    function reserveListingUpdate() {
+      let d = request.resource.data;
+      let rid = d.lastResId;
+      let r = getAfter(/databases/$(database)/documents/reservations/$(rid)).data;
+      return me().role == 'receiver' && emailOk()
+        && changed().hasOnly(['availableQuantity','reservedQuantity','lastResId','priorityUid','priorityUntil','updatedAt'])
+        && resource.data.status == 'active'
+        && request.time < resource.data.availableUntil
+        && businessVerified(resource.data.donorId)
+        && !exists(/databases/$(database)/documents/reservations/$(rid))
+        && existsAfter(/databases/$(database)/documents/reservations/$(rid))
+        && r.listingId == resource.id && r.receiverId == uid() && r.donorId == resource.data.donorId
+        && r.status == 'pending'
+        && isInt(r.quantity, 1, 5)
+        && r.unitPrice == resource.data.price
+        && r.total == r.unitPrice * r.quantity
+        && d.availableQuantity == resource.data.availableQuantity - r.quantity
+        && d.reservedQuantity == resource.data.reservedQuantity + r.quantity
+        && d.availableQuantity >= 0
+        && r.pickupDeadline > request.time
+        && r.pickupDeadline <= resource.data.availableUntil
+        && r.pickupDeadline <= request.time + duration.value(resource.data.holdMinutes, 'm') + duration.value(2, 'm')
+        // приоритет очереди: пока он действует, бронировать может только первый в очереди
+        && (resource.data.priorityUntil == null || resource.data.priorityUntil <= request.time || resource.data.priorityUid == uid())
+        && (d.priorityUid == resource.data.priorityUid || d.priorityUid == null);
+    }
+
+    // отмена / истечение брони возвращает количество в остаток; приоритет выдаётся только тому, кто стоит в очереди
+    function releaseListingUpdate() {
+      let d = request.resource.data;
+      let rid = d.lastResId;
+      let before = get(/databases/$(database)/documents/reservations/$(rid)).data;
+      let after = getAfter(/databases/$(database)/documents/reservations/$(rid)).data;
+      return changed().hasOnly(['availableQuantity','reservedQuantity','lastResId','priorityUid','priorityUntil','updatedAt'])
+        && (before.receiverId == uid() || before.donorId == uid())
+        && before.listingId == resource.id && before.status == 'pending'
+        && after.status in ['cancelled', 'expired']
+        && d.availableQuantity == resource.data.availableQuantity + before.quantity
+        && d.reservedQuantity == resource.data.reservedQuantity - before.quantity
+        && d.reservedQuantity >= 0
+        && (d.priorityUid == null
+            || (exists(/databases/$(database)/documents/listings/$(resource.id)/waitlist/$(d.priorityUid))
+                && d.priorityUntil <= request.time + duration.value(16, 'm')));
+    }
+
+    match /listings/{listingId} {
+      allow read: if signedIn();
+      allow create: if isActive() && me().role == 'donor' && emailOk() && validNewListing();
+      allow update: if (isActive() && (ownerListingUpdate() || reserveListingUpdate() || releaseListingUpdate()))
+        // модерация: админ скрывает/снимает объявление
+        || (isAdmin() && changed().hasOnly(['status','moderationNote','updatedAt'])
+            && request.resource.data.status in ['active','hidden','removed']);
+      allow delete: if (isActive() && resource.data.donorId == uid() && resource.data.reservedQuantity == 0) || isAdmin();
+
+      match /media/{n} {
+        allow read: if signedIn();
+        allow create, update: if isActive() && existsAfter(/databases/$(database)/documents/listings/$(listingId))
+          && getAfter(/databases/$(database)/documents/listings/$(listingId)).data.donorId == uid()
+          && request.resource.data.keys().hasOnly(['data','n'])
+          && request.resource.data.data is string && request.resource.data.data.size() < 260000;
+        allow delete: if isActive() && get(/databases/$(database)/documents/listings/$(listingId)).data.donorId == uid();
+      }
+
+      match /waitlist/{waitUid} {
+        allow read: if signedIn();
+        allow create: if isActive() && waitUid == uid() && me().role == 'receiver' && emailOk()
+          && get(/databases/$(database)/documents/listings/$(listingId)).data.availableQuantity == 0
+          && request.resource.data.keys().hasOnly(['uid','name','quantity','createdAt'])
+          && request.resource.data.uid == uid()
+          && isStr(request.resource.data.name, 1, 80)
+          && isInt(request.resource.data.quantity, 1, 5)
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if signedIn() && (waitUid == uid() || isAdmin()
+          || get(/databases/$(database)/documents/listings/$(listingId)).data.donorId == uid());
+      }
+    }
+
+    // ---------- бронирования ----------
+    function resCreateOk(rid) {
+      let d = request.resource.data;
+      let l = get(/databases/$(database)/documents/listings/$(d.listingId)).data;
+      return isActive() && me().role == 'receiver' && emailOk()
+        && d.keys().hasOnly(['receiverId','receiverName','donorId','businessId','businessName','listingId','listingTitle','quantity','unitPrice','total','commissionEstimate','status','createdAt','pickupDeadline','reviewed','updatedAt'])
+        && d.receiverId == uid() && isStr(d.receiverName, 1, 80)
+        && d.donorId == l.donorId && d.businessId == l.businessId && d.businessName == l.businessName
+        && d.listingTitle == l.title
+        && d.status == 'pending' && d.reviewed == false
+        && d.commissionEstimate is number && d.commissionEstimate >= 0 && d.commissionEstimate <= d.total
+        && isInt(d.total, 0, 500000) && isInt(d.unitPrice, 0, 100000)
+        && d.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/listings/$(d.listingId)).data.lastResId == rid;
+    }
+    function resListingAfterOk(lid, rid, dReserved, dSold) {
+      let lb = get(/databases/$(database)/documents/listings/$(lid)).data;
+      let la = getAfter(/databases/$(database)/documents/listings/$(lid)).data;
+      return la.lastResId == rid && la.reservedQuantity == lb.reservedQuantity + dReserved
+        && la.soldQuantity == lb.soldQuantity + dSold;
+    }
+    match /reservations/{resId} {
+      allow read: if signedIn() && (resource.data.receiverId == uid() || resource.data.donorId == uid() || isAdmin());
+      allow create: if resCreateOk(resId);
+      allow update: if isActive() && resource.data.status == 'pending' && (
+        // получатель отменяет: не позднее чем за 15 минут до конца окна выдачи
+        (resource.data.receiverId == uid()
+          && changed().hasOnly(['status','cancelledBy','cancelledAt','updatedAt'])
+          && request.resource.data.status == 'cancelled' && request.resource.data.cancelledBy == 'receiver'
+          && request.time < resource.data.pickupDeadline - duration.value(15, 'm')
+          && resListingAfterOk(resource.data.listingId, resId, -resource.data.quantity, 0)
+          && getAfter(/databases/$(database)/documents/listings/$(resource.data.listingId)).data.availableQuantity
+               == get(/databases/$(database)/documents/listings/$(resource.data.listingId)).data.availableQuantity + resource.data.quantity)
+        // донор отдал заказ
+        || (resource.data.donorId == uid()
+          && changed().hasOnly(['status','completedAt','updatedAt'])
+          && request.resource.data.status == 'completed'
+          && resListingAfterOk(resource.data.listingId, resId, -resource.data.quantity, resource.data.quantity))
+        // донор отменил заказ
+        || (resource.data.donorId == uid()
+          && changed().hasOnly(['status','cancelledBy','cancelledAt','updatedAt'])
+          && request.resource.data.status == 'cancelled' && request.resource.data.cancelledBy == 'donor'
+          && resListingAfterOk(resource.data.listingId, resId, -resource.data.quantity, 0))
+        // срок выдачи истёк: освободить остаток может любая из сторон
+        || ((resource.data.donorId == uid() || resource.data.receiverId == uid())
+          && changed().hasOnly(['status','expiredAt','updatedAt'])
+          && request.resource.data.status == 'expired'
+          && request.time > resource.data.pickupDeadline
+          && resListingAfterOk(resource.data.listingId, resId, -resource.data.quantity, 0)))
+      // флаг «отзыв оставлен» ставит получатель вместе с созданием отзыва
+      || (isActive() && resource.data.status == 'completed' && resource.data.receiverId == uid()
+          && resource.data.reviewed == false
+          && changed().hasOnly(['reviewed','updatedAt']) && request.resource.data.reviewed == true
+          && existsAfter(/databases/$(database)/documents/reviews/$(resId)));
+      allow delete: if false;
+    }
+
+    // ---------- отзывы ----------
+    match /reviews/{reviewId} {
+      allow read: if signedIn();
+      allow create: if isActive() && me().role == 'receiver'
+        && request.resource.data.keys().hasOnly(['receiverId','receiverName','businessId','businessName','reservationId','rating','comment','createdAt'])
+        && request.resource.data.receiverId == uid()
+        && request.resource.data.reservationId == reviewId
+        && get(/databases/$(database)/documents/reservations/$(reviewId)).data.receiverId == uid()
+        && get(/databases/$(database)/documents/reservations/$(reviewId)).data.status == 'completed'
+        && get(/databases/$(database)/documents/reservations/$(reviewId)).data.reviewed == false
+        && get(/databases/$(database)/documents/reservations/$(reviewId)).data.businessId == request.resource.data.businessId
+        && isInt(request.resource.data.rating, 1, 5)
+        && isStr(request.resource.data.comment, 0, 500)
+        && isStr(request.resource.data.receiverName, 1, 80)
+        && isStr(request.resource.data.businessName, 1, 60)
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ---------- уведомления ----------
+    function notifTypeOk(t) {
+      return t in ['reservation_new','reservation_cancelled','reservation_expired','reservation_completed','review_new','queue_available','business_verified','business_rejected','business_suspended','account_blocked','listing_removed','complaint_resolved'];
+    }
+    match /notifications/{nId} {
+      allow read: if signedIn() && resource.data.userId == uid();
+      allow create: if isActive() && request.resource.data.keys().hasOnly(['userId','type','params','refId','read','createdAt'])
+        && request.resource.data.read == false && request.resource.data.createdAt == request.time
+        && notifTypeOk(request.resource.data.type)
+        && request.resource.data.params is map && request.resource.data.params.size() <= 8
+        && request.resource.data.userId is string && request.resource.data.userId != uid()
+        && (
+          // участники одной брони могут уведомлять друг друга
+          (existsAfter(/databases/$(database)/documents/reservations/$(request.resource.data.refId))
+            && ((getAfter(/databases/$(database)/documents/reservations/$(request.resource.data.refId)).data.receiverId == uid()
+                 && getAfter(/databases/$(database)/documents/reservations/$(request.resource.data.refId)).data.donorId == request.resource.data.userId)
+             || (getAfter(/databases/$(database)/documents/reservations/$(request.resource.data.refId)).data.donorId == uid()
+                 && getAfter(/databases/$(database)/documents/reservations/$(request.resource.data.refId)).data.receiverId == request.resource.data.userId)))
+          // очередь: уведомить того, кто стоит в списке ожидания
+          || (request.resource.data.type == 'queue_available'
+              && exists(/databases/$(database)/documents/listings/$(request.resource.data.refId)/waitlist/$(request.resource.data.userId)))
+          // отзыв: уведомить владельца бизнеса
+          || (request.resource.data.type == 'review_new'
+              && existsAfter(/databases/$(database)/documents/reviews/$(request.resource.data.refId))
+              && getAfter(/databases/$(database)/documents/reviews/$(request.resource.data.refId)).data.businessId == request.resource.data.userId));
+      allow create: if isAdmin() && request.resource.data.keys().hasOnly(['userId','type','params','refId','read','createdAt'])
+        && request.resource.data.read == false && request.resource.data.createdAt == request.time
+        && notifTypeOk(request.resource.data.type);
+      allow update: if signedIn() && resource.data.userId == uid()
+        && changed().hasOnly(['read']) && request.resource.data.read == true;
+      allow delete: if signedIn() && resource.data.userId == uid();
+    }
+
+    // ---------- жалобы ----------
+    match /complaints/{cId} {
+      allow read: if signedIn() && (resource.data.reporterId == uid() || isAdmin());
+      allow create: if isActive() && emailOk()
+        && request.resource.data.keys().hasOnly(['reporterId','targetType','targetId','targetName','reason','text','status','createdAt'])
+        && request.resource.data.reporterId == uid()
+        && request.resource.data.targetType in ['listing','business','reservation','user','other']
+        && isStr(request.resource.data.targetId, 1, 80)
+        && isStr(request.resource.data.targetName, 0, 80)
+        && request.resource.data.reason in ['expired','unsafe','fraud','no_show','rude','other']
+        && isStr(request.resource.data.text, 5, 1000)
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt == request.time;
+      allow update: if isAdmin() && changed().hasOnly(['status','adminNote','resolvedAt'])
+        && request.resource.data.status in ['open','resolved','dismissed'];
+      allow delete: if false;
+    }
+
+    // всё остальное закрыто
+    match /{document=**} { allow read, write: if false; }
+  }
+}
